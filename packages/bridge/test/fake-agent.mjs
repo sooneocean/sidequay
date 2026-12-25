@@ -1,4 +1,5 @@
 // A small ACP agent. The prompt text picks what it does; FAKE_MODES picks the modes it offers.
+import { closeSync } from 'node:fs'
 import { Readable, Writable } from 'node:stream'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { agent, methods, ndJsonStream, RequestError } from '@agentclientprotocol/sdk'
@@ -40,7 +41,14 @@ agent({ name: 'fake' })
     else if (text === 'ask') await say(`${await ask('a')}`)
     else if (text === 'ask two') await say((await Promise.all([ask('a'), ask('b')])).join(' '))
     else if (text === 'crash') process.exit(3)
-    else if (text === 'crash while asking') {
+    else if (text === 'close, then crash') {
+      closeSync(1)
+      setTimeout(() => process.exit(4), 200)
+      await new Promise(() => {})
+    } else if (text === 'close and hang') {
+      closeSync(1)
+      await new Promise(() => {})
+    } else if (text === 'crash while asking') {
       setTimeout(() => process.exit(3), 100)
       await ask('a')
     } else if (text === 'slow' || text === 'stubborn') {

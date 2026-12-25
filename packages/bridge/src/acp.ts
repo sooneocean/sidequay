@@ -19,6 +19,7 @@ export interface AgentSession {
 
 export type OpenSession = (spec: AgentSpec, cwd: string, handlers: AcpHandlers) => Promise<AgentSession>
 
+const CLOSE_GRACE_MS = 1000
 const START_TIMEOUT_MS = 45_000
 const AUTH_REQUIRED = -32000
 
@@ -59,6 +60,15 @@ export const openAcpSession: OpenSession = async (spec, cwd, handlers) => {
     child.once('exit', (code, signal) => fail(signal ? `signal ${signal}` : `exit code ${code}`))
   })
   died.catch(() => {})
+  // A dying agent's output can close before its exit is known. The exit says why, so wait for it.
+  child.stdout.once('close', () => {
+    const timer = setTimeout(() => killTree(child), CLOSE_GRACE_MS)
+    child.once('exit', () => clearTimeout(timer))
+  })
+  const explain = async (err: unknown): Promise<never> => {
+    if (child.stdout.readableEnded || child.stdout.destroyed) await died
+    throw err
+  }
   const close = () => {
     closing = true
     killTree(child)
@@ -87,9 +97,9 @@ export const openAcpSession: OpenSession = async (spec, cwd, handlers) => {
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error(`${spec.name} did not start within ${START_TIMEOUT_MS / 1000} seconds.`)), START_TIMEOUT_MS)
     })
-    const sessionId = await Promise.race([start(), died, timeout])
+    const sessionId = await Promise.race([start().catch(explain), died, timeout])
     return {
-      prompt: async (text) => (await Promise.race([agent.request(methods.agent.session.prompt, { sessionId, prompt: [{ type: 'text', text }] }), died])).stopReason,
+      prompt: async (text) => (await Promise.race([agent.request(methods.agent.session.prompt, { sessionId, prompt: [{ type: 'text', text }] }).catch(explain), died])).stopReason,
       cancel: () => agent.notify(methods.agent.session.cancel, { sessionId }),
       close,
     }

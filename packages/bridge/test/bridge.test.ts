@@ -206,6 +206,14 @@ describe('connections and stopping', () => {
     expect(textOf(await say('mode'))).toBe('default')
   })
 
+  it('waits for the exit when the connection closes first, and ends an agent that hangs', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    await start()
+    expect((await say('close, then crash')).at(-1)).toMatchObject({ type: 'RUN_ERROR', message: expect.stringContaining('exit code 4') })
+    expect((await say('close and hang')).at(-1)).toMatchObject({ type: 'RUN_ERROR', message: expect.stringContaining('SIGTERM') })
+    expect(textOf(await say('mode'))).toBe('default')
+  })
+
   it('runs two agents side by side and forgets a closed conversation', async () => {
     await start([fake('one'), fake('two')])
     const [a, b] = await Promise.all([
