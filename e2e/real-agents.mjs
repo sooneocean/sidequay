@@ -56,7 +56,7 @@ try {
   assert(!page.url().includes('token'), 'the token is gone from the address bar')
 
   const dock = (name) => page.getByRole('region', { name, exact: true })
-  // One after the other: both boxes share the page's keyboard focus
+  // Type and click in one dock at a time: they share one keyboard and one mouse
   const send = async (name, text) => {
     await dock(name).locator('textarea').fill(text)
     await dock(name).locator('textarea').press('Enter')
@@ -73,27 +73,29 @@ try {
   await Promise.all(agents.map(([name]) => approval(name).waitFor({ timeout: 10_000 })))
   assert(true, 'both approvals are still there after a reload')
 
-  await Promise.all(agents.map(([name]) => approval(name).locator('button.primary').click()))
+  for (const [name] of agents) await approval(name).locator('button.primary').click()
   await Promise.all(agents.map(([name]) => dock(name).locator('.composer button[type=submit]').waitFor({ timeout: 40_000 })))
   for (const [name, file] of agents) assert(existsSync(join(project, file)) && readFileSync(join(project, file), 'utf8').trim() === 'papaya', `${name} wrote the file after approval`)
   for (const [, file] of agents) assert(await page.locator('.changes summary', { hasText: file }).isVisible(), `${file} is listed under changes`)
   await page.screenshot({ path: join(shots, 'done.png') })
 
   for (const [name, file] of agents) await send(name, `Create a file named no-${file} that contains the word no. If it is refused, do not try another way; just say so.`)
+  await Promise.all(agents.map(([name]) => approval(name).waitFor({ timeout: 40_000 })))
+  for (const [name] of agents) await approval(name).locator('.answers button').last().click()
   await Promise.all(
     agents.map(async ([name, file]) => {
-      await approval(name).waitFor({ timeout: 40_000 })
-      await approval(name).locator('.answers button').last().click()
       await dock(name).locator('.composer button[type=submit]').waitFor({ timeout: 40_000 })
       assert(!existsSync(join(project, `no-${file}`)), `${name} respects a rejection`)
     }),
   )
 
   for (const [name] of agents) await send(name, 'Write a 2000 word story about a lighthouse, directly in the chat. Use no tools.')
+  for (const [name] of agents) {
+    await until(`${name} starts to write`, async () => (await dock(name).locator('.text').last().innerText()).length > 60)
+    await dock(name).locator('.composer button').click()
+  }
   await Promise.all(
     agents.map(async ([name]) => {
-      await until(`${name} starts to write`, async () => (await dock(name).locator('.text').last().innerText()).length > 60)
-      await dock(name).locator('.composer button').click()
       await dock(name).locator('.log > p.fine').waitFor({ timeout: 15_000 })
       assert(true, `${name} stops when asked`)
     }),
