@@ -1,0 +1,39 @@
+{
+  "name": "@sidequay/bridge",
+  "version": "0.0.1",
+  "description": "Local bridge that serves ACP coding agents (Claude Code, Antigravity, ...) to a web page over AG-UI",
+  "type": "module",
+  "license": "MIT",
+  "private": true,
+  "bin": {
+    "sidequay": "./dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22.19"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@ag-ui/core": "^1.0.8",
+    "@agentclientprotocol/claude-agent-acp": "^0.119.2",
+    "@agentclientprotocol/sdk": "^2.16.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@ag-ui/client": "^1.0.8",
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sooneocean/sidequay.git",
+    "directory": "packages/bridge"
+  }
+}

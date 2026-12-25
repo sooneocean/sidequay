@@ -1,0 +1,26 @@
+{
+  "name": "sidequay-monorepo",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "start": "npm run build -w @sidequay/bridge --silent && node packages/bridge/dist/cli.js",
+    "dev:web": "npm run dev -w @sidequay/web",
+    "build": "npm run build --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "test:real": "node e2e/real-agents.mjs",
+    "test:public": "node e2e/public-page.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.1"
+  }
+}
