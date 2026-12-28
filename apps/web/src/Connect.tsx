@@ -1,5 +1,6 @@
 import { type FormEvent, useState } from 'react'
 import { type Link, parseLink } from './bridge.ts'
+import { bridgeCommand } from './command.ts'
 import { t } from './i18n.ts'
 
 interface Props {
@@ -35,12 +36,12 @@ export function Connect({ busy, error, onRetry, onLink }: Props) {
           <ol>
             <li>
               {t('step1')}
-              <pre>npm start -- --cwd /path/to/project --web {location.origin}</pre>
+              <pre>{bridgeCommand()}</pre>
             </li>
             <li>
               {t('step2')}
               <form onSubmit={submit}>
-                <input name="link" aria-label={t('linkLabel')} aria-invalid={bad} autoComplete="off" spellCheck={false} placeholder={`${location.origin}/#port=…&token=…`} />
+                <input name="link" aria-label={t('linkLabel')} aria-invalid={bad} autoComplete="off" spellCheck={false} placeholder={`${location.origin}/app/#port=…&token=…`} />
                 <button type="submit" className="primary">
                   {t('connect')}
                 </button>

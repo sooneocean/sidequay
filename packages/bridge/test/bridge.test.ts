@@ -1,270 +1,342 @@
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { request, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import type { Server } from 'node:http'
-import { request } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { HttpAgent } from '@ag-ui/client'
-import { EventSchema } from '@ag-ui/core/schemas'
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { AgentUnavailableError, findOnPath, type AgentSpec } from '../src/agents.ts'
-import { Bridge, listen } from '../src/server.ts'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { WebSocket } from 'ws'
+import { AgentUnavailableError, builtinAgents, claudeSettings, findOnPath, type AgentSpec } from '../src/agents.ts'
+import { Bridge } from '../src/server.ts'
+import { stateFromHook } from '../src/session.ts'
 
 const ORIGIN = 'https://dock.example'
 const TOKEN = 'test-token'
-const fake = (id = 'fake', env: Record<string, string> = {}): AgentSpec => ({
+const script = fileURLToPath(new URL('./fake-agent.mjs', import.meta.url))
+const fake = (id = 'fake'): AgentSpec => ({
   id,
   name: 'Fake',
-  askMode: 'default',
-  loginHint: 'Sign in first.',
-  launch: () => ({ command: process.execPath, args: [fileURLToPath(new URL('./fake-agent.mjs', import.meta.url))], env }),
+  launch: ({ url }) => ({ command: '/usr/bin/env', args: [`HOOK_URL=${url}`, process.execPath, script] }),
 })
 
-let bridge: Bridge | undefined
-let server: Server | undefined
+let bridge: Bridge
+let server: Server
 let base = ''
-async function start(agents: AgentSpec[] = [fake()], cancelGraceMs?: number) {
-  bridge = new Bridge({ token: TOKEN, cwd: process.cwd(), origins: [ORIGIN], agents, ...(cancelGraceMs ? { cancelGraceMs } : {}) })
-  server = await listen(bridge, 0)
+let cwd = ''
+const pages: Page[] = []
+beforeEach(() => {
+  cwd = realpathSync(mkdtempSync(join(tmpdir(), 'sidequay-')))
+})
+async function start(agents: AgentSpec[] = [fake()]) {
+  bridge = new Bridge({ token: TOKEN, cwd, origins: [ORIGIN], agents })
+  server = await bridge.listen(0)
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
 }
 afterEach(async () => {
   vi.restoreAllMocks()
+  for (const page of pages.splice(0)) page.socket.terminate()
   bridge?.close()
   server?.closeAllConnections()
-  await new Promise((resolve) => (server ? server.close(resolve) : resolve(null)))
-  bridge = server = undefined
+  await new Promise((resolve) => (server?.listening ? server.close(resolve) : resolve(null)))
+  rmSync(cwd, { recursive: true, force: true })
 })
 
-type Ev = Record<string, any>
 const auth = { authorization: `Bearer ${TOKEN}`, origin: ORIGIN }
-let runs = 0
 const api = (path: string, init: RequestInit = {}) => fetch(base + path, { ...init, headers: { ...auth, ...(init.headers as Record<string, string>) } })
-const post = (body: object, agent = 'fake', signal?: AbortSignal) =>
-  api(`/v1/agents/${agent}/runs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), ...(signal ? { signal } : {}) })
-const input = (text: string | null, extra: object = {}) => ({
-  threadId: 't',
-  runId: `r${++runs}`,
-  messages: text === null ? [] : [{ id: `u${runs}`, role: 'user', content: text }],
-  tools: [],
-  context: [],
-  ...extra,
-})
-/** Reads a stream to its end and checks every event against the official AG-UI schema. */
-async function read(res: Response): Promise<Ev[]> {
-  expect(res.status).toBe(200)
-  const events = (await res.text()).split('\n\n').flatMap((block) => /^data: (.*)$/m.exec(block)?.[1] ?? []).map((line) => JSON.parse(line) as Ev)
-  for (const event of events) expect(EventSchema.safeParse(event).error, JSON.stringify(event)).toBeUndefined()
-  return events
+const post = (path: string, body: unknown, headers: Record<string, string> = {}) => api(path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) })
+const open = async (agentId = 'fake') => ((await (await post('/v1/sessions', { agentId, cols: 80, rows: 24 })).json()) as { id: string }).id
+const info = async () => (await (await api('/v1/info')).json()) as { sessions: Array<{ id: string; state: string }>; agents: Array<Record<string, unknown>>; protocol: number }
+
+interface Page {
+  socket: WebSocket
+  output: string
+  messages: Array<Record<string, unknown>>
+  closed: number | null
 }
-const say = async (text: string, agent?: string) => read(await post(input(text), agent))
-const textOf = (events: Ev[]) => events.filter((e) => e.type === 'TEXT_MESSAGE_CONTENT').map((e) => e.delta).join('')
-const interruptOf = (events: Ev[]) => events.at(-1)!.outcome.interrupts[0]
-const answer = (interrupt: Ev, optionId: string) => post(input(null, { resume: [{ interruptId: interrupt.id, status: 'resolved', payload: { optionId } }] }))
-const threadState = async () => ((await (await api('/v1/info')).json()) as Ev).threads[0]?.state
+function connect(id: string, { token = TOKEN, origin = ORIGIN, host }: { token?: string; origin?: string; host?: string } = {}): Page {
+  const socket = new WebSocket(`${base.replace('http', 'ws')}/v1/sessions/${id}`, ['sidequay', `token.${token}`], { origin, ...(host ? { headers: { host } } : {}) })
+  const page: Page = { socket, output: '', messages: [], closed: null }
+  socket.on('message', (data, binary) => (binary ? (page.output += data.toString()) : page.messages.push(JSON.parse(data.toString()))))
+  socket.on('close', (code) => (page.closed = code))
+  socket.on('error', (err) => page.messages.push({ error: err.message }))
+  pages.push(page)
+  return page
+}
+const until = (check: () => unknown) => vi.waitFor(async () => expect(await check()).toBeTruthy(), { timeout: 8000, interval: 20 })
+const shows = (page: Page, text: string | RegExp) => until(() => (typeof text === 'string' ? page.output.includes(text) : text.test(page.output)))
+const type = (page: Page, line: string) => page.socket.send(Buffer.from(`${line}\r`))
+const stateOf = (page: Page) => page.messages.findLast((m) => m.type === 'state')?.state
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
 
-describe('a turn', () => {
-  it('streams text, reasoning, plan and tools as AG-UI', async () => {
+describe('a session', () => {
+  it('runs the program in a real terminal of the given size, in the project folder', async () => {
     await start()
-    const events = await say('hello')
-    expect(events.map((e) => e.type)).toEqual([
-      'RUN_STARTED', 'REASONING_START', 'REASONING_MESSAGE_START', 'REASONING_MESSAGE_CONTENT', 'REASONING_MESSAGE_END', 'REASONING_END', 'ACTIVITY_SNAPSHOT',
-      'TEXT_MESSAGE_START', 'TEXT_MESSAGE_CONTENT', 'TEXT_MESSAGE_CONTENT', 'TEXT_MESSAGE_END', 'TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END', 'TOOL_CALL_RESULT',
-      'TEXT_MESSAGE_START', 'TEXT_MESSAGE_CONTENT', 'TEXT_MESSAGE_END', 'RUN_FINISHED',
-    ])
-    expect(events[0]!.input.messages[0].content).toBe('hello')
-    expect(events.find((e) => e.type === 'TOOL_CALL_RESULT')).toMatchObject({ content: 'contents', metadata: { status: 'completed' } })
-    expect(events.at(-1)!.outcome).toEqual({ type: 'success' })
+    const page = connect(await open())
+    await shows(page, `80x24 ${cwd}`)
+    type(page, '你好 there')
+    await shows(page, 'you said: 你好 there')
+    page.socket.send(JSON.stringify({ type: 'resize', cols: 100, rows: 30 }))
+    await shows(page, 'size 100x30')
   })
 
-  it('works with the official AG-UI client, which also verifies the event order, through an approval', async () => {
+  it('ignores nonsense from the page', async () => {
     await start()
-    const agent = new HttpAgent({ url: `${base}/v1/agents/fake/runs`, headers: auth, threadId: 'official' })
-    agent.addMessage({ id: 'u', role: 'user', content: 'ask' })
-    let interrupts: Ev[] = []
-    await agent.runAgent({}, { onRunFinishedEvent: ({ event }) => void (interrupts = (event as Ev).outcome.interrupts ?? []) })
-    expect(interrupts).toHaveLength(1)
-    await agent.runAgent({ resume: [{ interruptId: interrupts[0]!.id, status: 'resolved', payload: { optionId: 'yes' } }] })
-    expect(agent.messages.at(-1)).toMatchObject({ role: 'assistant', content: 'allowed' })
+    const page = connect(await open())
+    await shows(page, 'ready')
+    for (const bad of ['{', 'null', '{"type":"resize"}', '{"type":"resize","cols":1e9,"rows":10}', '{"type":"resize","cols":0,"rows":-1}']) page.socket.send(bad)
+    type(page, 'still here')
+    await shows(page, 'you said: still here')
+    expect(page.output).not.toContain('size ')
   })
 
-  it('always puts the agent into the mode that asks, whatever its own settings say', async () => {
+  it('keeps working without a page, and shows a later page the same screen with its colours', async () => {
     await start()
-    expect(textOf(await say('mode'))).toBe('default')
+    const id = await open()
+    const first = connect(id)
+    await shows(first, 'ready')
+    type(first, 'later')
+    first.socket.close()
+    await until(() => first.closed)
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    const second = connect(id)
+    await shows(second, 'done later')
+    expect(second.messages[0]).toEqual({ type: 'screen', cols: 80, rows: 24 })
+    expect(second.output).toContain('\x1b[32mready')
+    expect(second.output.match(/done later/g)).toHaveLength(1)
   })
 
-  it('does not start an agent that has no such mode', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {})
-    await start([fake('fake', { FAKE_MODES: 'auto,yolo' })])
-    expect((await say('mode')).at(-1)).toMatchObject({ type: 'RUN_ERROR', message: expect.stringContaining('no mode that asks') })
-  })
-
-  it('explains how to sign in', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {})
-    await start([fake('fake', { FAKE_AUTH: '1' })])
-    expect((await say('hello')).at(-1)).toMatchObject({ type: 'RUN_ERROR', message: expect.stringContaining('Sign in first.') })
-  })
-
-  it('reports an early stop as an error, not as success', async () => {
+  it('keeps what has scrolled away', async () => {
     await start()
-    expect((await say('refuse')).at(-1)).toMatchObject({ type: 'RUN_ERROR', code: 'refusal' })
+    const id = await open()
+    const first = connect(id)
+    await shows(first, 'ready')
+    type(first, 'lines 200')
+    await shows(first, 'line 200\r\n')
+    const second = connect(id)
+    await shows(second, 'line 200')
+    expect(second.output).toMatch(/line 1\r?\n/)
   })
 
-  it('shows output that arrives after a turn with the next run', async () => {
+  it('moves to the newest page', async () => {
     await start()
-    await say('background')
-    await new Promise((resolve) => setTimeout(resolve, 200))
-    expect(textOf(await say('mode'))).toBe('late newsdefault')
+    const id = await open()
+    const first = connect(id)
+    await shows(first, 'ready')
+    const second = connect(id)
+    await until(() => first.closed === 4001)
+    type(second, 'mine')
+    await shows(second, 'you said: mine')
   })
 
-  it('does not pass on account details from vendor messages', async () => {
+  it('answers the questions a program asks its terminal while no page is there', async () => {
     await start()
-    expect(JSON.stringify(await say('vendor'))).not.toContain('someone@example.com')
+    const id = await open()
+    const first = connect(id)
+    await shows(first, 'ready')
+    first.socket.send(Buffer.from('cursor\r'), () => first.socket.terminate())
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    const second = connect(id)
+    await shows(second, 'cursor answered')
+  })
+
+  it('reports the exit code and keeps the last screen', async () => {
+    await start()
+    const page = connect(await open())
+    await shows(page, 'ready')
+    type(page, 'exit 3')
+    await until(() => stateOf(page) === 'exited')
+    expect(page.messages.at(-1)).toEqual({ type: 'state', state: 'exited', exitCode: 3 })
+    expect((await info()).sessions[0]!.state).toBe('exited')
+  })
+
+  it('ends the program and everything it started, even if they resist', async () => {
+    await start()
+    const id = await open()
+    const page = connect(id)
+    await shows(page, 'ready')
+    type(page, 'child')
+    await shows(page, /child \d+\r\n/)
+    const pid = Number(/child (\d+)\r\n/.exec(page.output)![1])
+    type(page, 'stubborn')
+    await shows(page, 'will ignore')
+    expect(alive(pid)).toBe(true)
+    expect((await api(`/v1/sessions/${id}`, { method: 'DELETE' })).status).toBe(204)
+    await until(() => page.closed === 4404)
+    await until(() => !alive(pid))
+    expect((await info()).sessions).toEqual([])
+  })
+
+  it('does not make the agent believe it runs inside another one', async () => {
+    process.env.CLAUDECODE = '1'
+    try {
+      await start()
+      const page = connect(await open())
+      await shows(page, 'ready')
+      type(page, 'env CLAUDECODE')
+      await shows(page, 'CLAUDECODE=(unset)')
+    } finally {
+      delete process.env.CLAUDECODE
+    }
+  })
+
+  it('limits how many run at once and refuses senseless sizes and unknown agents', async () => {
+    await start()
+    expect((await post('/v1/sessions', { agentId: 'fake', cols: 0, rows: 24 })).status).toBe(400)
+    expect((await post('/v1/sessions', { agentId: 'nope', cols: 80, rows: 24 })).status).toBe(404)
+    for (let i = 0; i < 8; i++) await open()
+    expect((await post('/v1/sessions', { agentId: 'fake', cols: 80, rows: 24 })).status).toBe(429)
+  })
+
+  it('says when a program is not installed', async () => {
+    const missing: AgentSpec = { ...fake('missing'), launch: () => { throw new AgentUnavailableError('Install it first.') } }
+    await start([missing])
+    expect((await info()).agents).toEqual([{ id: 'missing', name: 'Fake', available: false, reason: 'Install it first.' }])
+    const res = await post('/v1/sessions', { agentId: 'missing', cols: 80, rows: 24 })
+    expect([res.status, ((await res.json()) as { message: string }).message]).toEqual([409, 'Install it first.'])
   })
 })
 
-describe('approvals', () => {
-  it('ends the run with the change to review and continues the same turn after the answer', async () => {
+describe('status', () => {
+  it('follows the hooks through an approval that is answered in the terminal', async () => {
     await start()
-    const first = await say('ask')
-    expect(interruptOf(first)).toMatchObject({ message: 'Write a.txt', toolCallId: 'a', metadata: { input: { file: 'a' }, diffs: [{ path: '/w/a.txt', oldText: null, newText: 'a' }] } })
-    expect(first.find((e) => e.type === 'TOOL_CALL_ARGS')!.delta).toBe('{"file":"a"}')
-    expect(await threadState()).toBe('waiting')
-    const second = await read(await answer(interruptOf(first), 'yes'))
-    expect(textOf(second)).toBe('allowed')
-    expect(second.find((e) => e.type === 'TOOL_CALL_RESULT')!.metadata.status).toBe('completed')
+    const page = connect(await open())
+    await shows(page, 'ready')
+    type(page, 'write hello.txt')
+    await until(() => stateOf(page) === 'waiting')
+    type(page, 'y')
+    await until(() => stateOf(page) === 'idle')
+    expect(page.messages.filter((m) => m.type === 'state').map((m) => m.state)).toEqual(['open', 'working', 'waiting', 'idle'])
   })
 
-  it('passes on a rejection', async () => {
+  it('takes reports only with the secret of a session, and never answers with a decision', async () => {
     await start()
-    expect(textOf(await read(await answer(interruptOf(await say('ask')), 'no')))).toBe('rejected')
+    const page = connect(await open())
+    await shows(page, 'ready')
+    type(page, 'env SIDEQUAY_HOOK_SECRET')
+    await shows(page, /SIDEQUAY_HOOK_SECRET=[\w-]{32}\r\n/)
+    const secret = /SIDEQUAY_HOOK_SECRET=([\w-]{32})/.exec(page.output)![1]!
+    const report = (token: string, agent = 'fake') =>
+      fetch(`${base}/v1/hooks/${agent}`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: '{"hook_event_name":"PermissionRequest"}' })
+    expect((await report('wrong')).status).toBe(401)
+    expect((await report(TOKEN)).status).toBe(401)
+    expect((await report(secret, 'other')).status).toBe(401)
+    const res = await report(secret)
+    expect([res.status, await res.text()]).toEqual([204, ''])
+    // The agent knows this secret, so it must not open anything else
+    expect((await fetch(`${base}/v1/info`, { headers: { authorization: `Bearer ${secret}` } })).status).toBe(401)
   })
 
-  it('asks one at a time when the agent wants two at once', async () => {
-    await start()
-    const second = await read(await answer(interruptOf(await say('ask two')), 'yes'))
-    expect(interruptOf(second).toolCallId).toBe('b')
-    expect(textOf(await read(await answer(interruptOf(second), 'no')))).toBe('allowed rejected')
-  })
-
-  it('refuses new messages, unknown options and stale or repeated answers', async () => {
-    await start()
-    const interrupt = interruptOf(await say('ask'))
-    expect((await post(input('hello'))).status).toBe(409)
-    expect((await answer(interrupt, 'root')).status).toBe(400)
-    expect((await answer({ id: 'other' }, 'yes')).status).toBe(409)
-    expect(await threadState()).toBe('waiting')
-    await read(await answer(interrupt, 'yes'))
-    expect((await answer(interrupt, 'yes')).status).toBe(409)
+  it('understands the events it subscribes to', () => {
+    const { hooks } = JSON.parse(claudeSettings({ url: 'http://127.0.0.1:1/x', secretEnv: 'S' })) as { hooks: Record<string, unknown> }
+    for (const event of Object.keys(hooks)) expect(stateFromHook({ hook_event_name: event, notification_type: 'permission_prompt' }), event).not.toBeNull()
+    expect(stateFromHook({ hook_event_name: 'Notification', notification_type: 'idle_prompt' })).toBeNull()
+    expect(stateFromHook(null)).toBeNull()
   })
 })
 
-describe('connections and stopping', () => {
-  it('keeps working when the page leaves, and replays from any position', async () => {
+describe('changes', () => {
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd, stdio: 'pipe' })
+  const read = async () => (await (await api('/v1/changes')).json()) as { git: boolean; truncated: boolean; files: Array<{ path: string; status: string; patch: string | null }> }
+
+  it('says so outside a repository', async () => {
     await start()
-    const leave = new AbortController()
-    const res = await post(input('slow'), 'fake', leave.signal)
-    await res.body!.getReader().read()
-    leave.abort()
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    expect(await threadState()).toBe('running')
-    expect((await post(input('hello'))).status).toBe(409)
-    const replay = api('/v1/threads/t/events')
-    expect((await api('/v1/threads/t/cancel', { method: 'POST' })).status).toBe(200)
-    const all = await read(await replay)
-    expect(all[0]!.type).toBe('RUN_STARTED')
-    expect(all.at(-1)!.outcome).toEqual({ type: 'cancelled' })
-    expect(await read(await api(`/v1/threads/t/events?after=${all.length - 1}`))).toEqual([all.at(-1)])
+    expect(await read()).toEqual({ git: false, files: [], truncated: false })
   })
 
-  it('stops while an approval is waiting, without approving it', async () => {
+  it('works before the first commit', async () => {
+    git('init', '-q')
+    writeFileSync(join(cwd, 'staged.txt'), 'a\n')
+    git('add', '.')
     await start()
-    const interrupt = interruptOf(await say('ask'))
-    await api('/v1/threads/t/cancel', { method: 'POST' })
-    const events = await read(await api('/v1/threads/t/events'))
-    expect(events.at(-1)!.outcome).toEqual({ type: 'cancelled' })
-    expect(textOf(events)).toBe('cancelled')
-    expect((await answer(interrupt, 'yes')).status).toBe(409)
+    expect(await read()).toEqual({ git: true, truncated: false, files: [{ path: 'staged.txt', status: 'added', patch: '@@ -0,0 +1 @@\n+a' }] })
   })
 
-  it('ends an agent that ignores the stop request, then starts a fresh one', async () => {
-    await start([fake()], 150)
-    const running = post(input('stubborn'))
-    await vi.waitFor(async () => expect(await threadState()).toBe('running'))
-    await new Promise((resolve) => setTimeout(resolve, 400))
-    await api('/v1/threads/t/cancel', { method: 'POST' })
-    expect((await read(await running)).at(-1)!.outcome).toEqual({ type: 'cancelled' })
-    expect(textOf(await say('mode'))).toBe('default')
-  })
-
-  it('reports a crash, also while an approval waits, and recovers with the next message', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {})
+  it('lists edits, deletions and new files, and does not follow links or show binary files', async () => {
+    git('init', '-q')
+    writeFileSync(join(cwd, 'edit 我.txt'), 'one\ntwo\n')
+    writeFileSync(join(cwd, 'gone.txt'), 'x\n')
+    writeFileSync(join(cwd, '.gitignore'), 'secret.env\n')
+    git('add', '.')
+    git('commit', '-qm', 'base')
+    writeFileSync(join(cwd, 'edit 我.txt'), 'one\n2\n')
+    rmSync(join(cwd, 'gone.txt'))
+    writeFileSync(join(cwd, 'secret.env'), 'KEY=1\n')
+    writeFileSync(join(cwd, 'new.txt'), 'hi\nthere\n')
+    writeFileSync(join(cwd, 'new.bin'), Buffer.from([1, 0, 2]))
+    symlinkSync('/etc/hosts', join(cwd, 'link'))
     await start()
-    expect((await say('crash')).at(-1)).toMatchObject({ type: 'RUN_ERROR', message: expect.stringContaining('exit code 3') })
-    const interrupt = interruptOf(await say('crash while asking'))
-    await vi.waitFor(async () => expect(await threadState()).toBe('idle'))
-    expect((await read(await api('/v1/threads/t/events'))).at(-1)!.type).toBe('RUN_ERROR')
-    expect((await answer(interrupt, 'yes')).status).toBe(409)
-    expect(textOf(await say('mode'))).toBe('default')
-  })
-
-  it('waits for the exit when the connection closes first, and ends an agent that hangs', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {})
-    await start()
-    expect((await say('close, then crash')).at(-1)).toMatchObject({ type: 'RUN_ERROR', message: expect.stringContaining('exit code 4') })
-    expect((await say('close and hang')).at(-1)).toMatchObject({ type: 'RUN_ERROR', message: expect.stringContaining('SIGTERM') })
-    expect(textOf(await say('mode'))).toBe('default')
-  })
-
-  it('runs two agents side by side and forgets a closed conversation', async () => {
-    await start([fake('one'), fake('two')])
-    const [a, b] = await Promise.all([
-      post({ ...input('hello'), threadId: 'a' }, 'one').then(read),
-      post({ ...input('hello'), threadId: 'b' }, 'two').then(read),
-    ])
-    expect(textOf(a)).toBe('HelloBye')
-    expect(textOf(b)).toBe('HelloBye')
-    expect((await post({ ...input('hello'), threadId: 'a' }, 'two')).status).toBe(409)
-    expect((await api('/v1/threads/a', { method: 'DELETE' })).status).toBe(200)
-    expect((await api('/v1/threads/a/events')).status).toBe(404)
+    const { files } = await read()
+    expect(Object.fromEntries(files.map(({ path, status, patch }) => [path, [status, patch]]))).toEqual({
+      'edit 我.txt': ['modified', '@@ -1,2 +1,2 @@\n one\n-two\n+2'],
+      'gone.txt': ['deleted', '@@ -1 +0,0 @@\n-x'],
+      'new.txt': ['untracked', '@@ -0,0 +1,2 @@\n+hi\n+there'],
+      'new.bin': ['untracked', null],
+      link: ['untracked', null],
+    })
   })
 })
 
 describe('access', () => {
   it('needs the token', async () => {
     await start()
-    expect((await fetch(`${base}/v1/info`)).status).toBe(401)
-    expect((await fetch(`${base}/v1/info`, { headers: { authorization: 'Bearer wrong' } })).status).toBe(401)
-    expect((await api('/v1/info')).status).toBe(200)
+    for (const authorization of ['', 'Bearer wrong']) expect((await api('/v1/info', { headers: { authorization } })).status).toBe(401)
+    const page = connect(await open(), { token: 'wrong' })
+    await until(() => page.closed)
+    expect(page.messages[0]!.error).toContain('401')
   })
 
   it('answers only the configured page, even with the right token', async () => {
     await start()
-    const preflight = await fetch(`${base}/v1/info`, { method: 'OPTIONS', headers: { origin: ORIGIN } })
-    expect(preflight.headers.get('access-control-allow-origin')).toBe(ORIGIN)
-    for (const origin of ['https://evil.example', 'null', `${ORIGIN}.evil.example`, 'http://dock.example']) {
-      const res = await fetch(`${base}/v1/info`, { headers: { ...auth, origin } })
-      expect(res.status).toBe(403)
-      expect(res.headers.get('access-control-allow-origin')).toBeNull()
+    const id = await open()
+    for (const origin of ['https://evil.example', 'http://dock.example', 'https://dock.example.evil.example', 'null']) {
+      const res = await api('/v1/info', { headers: { origin } })
+      expect([res.status, res.headers.get('access-control-allow-origin')]).toEqual([403, null])
+      const page = connect(id, { origin })
+      await until(() => page.closed)
+      expect(page.messages[0]!.error).toContain('403')
     }
+    const preflight = await fetch(`${base}/v1/info`, { method: 'OPTIONS', headers: { origin: ORIGIN } })
+    expect([preflight.status, preflight.headers.get('access-control-allow-origin')]).toEqual([204, ORIGIN])
   })
 
   it('refuses a rebound host name', async () => {
     await start()
+    const id = await open()
     const status = await new Promise((resolve) => request(`${base}/v1/info`, { headers: { ...auth, host: 'evil.example' } }, (res) => resolve(res.statusCode)).end())
     expect(status).toBe(403)
+    const page = connect(id, { host: 'evil.example' })
+    await until(() => page.closed)
+    expect(page.messages[0]!.error).toContain('403')
   })
 
-  it('refuses bodies that are not JSON, not AG-UI or too large', async () => {
+  it('refuses bodies that are not JSON or too large', async () => {
     await start()
-    expect((await api('/v1/agents/fake/runs', { method: 'POST', headers: { 'content-type': 'text/plain' }, body: '{}' })).status).toBe(415)
-    expect((await post({ nope: 1 })).status).toBe(400)
-    expect((await post({ ...input('x'), threadId: '../x' })).status).toBe(400)
-    expect((await post(input('x'.repeat(1_100_000)))).status).toBe(413)
-    expect((await post(input('x'), 'nobody')).status).toBe(404)
+    expect((await post('/v1/sessions', {}, { 'content-type': 'text/plain' })).status).toBe(415)
+    expect((await api('/v1/sessions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{' })).status).toBe(400)
+    expect((await post('/v1/sessions', 'x'.repeat(1_100_000))).status).toBe(413)
   })
 
-  it('lists agents that are not installed with the reason', async () => {
-    await start([{ ...fake(), launch: () => { throw new AgentUnavailableError('Install it first.') } }])
-    expect(((await (await api('/v1/info')).json()) as Ev).agents[0]).toEqual({ id: 'fake', name: 'Fake', available: false, reason: 'Install it first.' })
-    expect(findOnPath('surely-not-a-command')).toBeUndefined()
+  it('knows no other endpoints', async () => {
+    await start()
+    expect((await api('/v1/nope')).status).toBe(404)
+    expect((await api('/v1/sessions/nope', { method: 'DELETE' })).status).toBe(404)
+    const page = connect('nope')
+    await until(() => page.closed)
+    expect(page.messages[0]!.error).toContain('404')
   })
+})
+
+it('starts Claude Code in its asking mode and finds programs only when they can run', () => {
+  const claude = builtinAgents.find(({ id }) => id === 'claude')!
+  if (findOnPath('claude')) expect(claude.launch({ url: 'http://127.0.0.1:1', secretEnv: 'S' }).args.slice(0, 2)).toEqual(['--permission-mode', 'default'])
+  expect(findOnPath('sh', '/nope:/bin')).toBe('/bin/sh')
+  expect(findOnPath('surely-not-installed')).toBeUndefined()
 })

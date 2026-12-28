@@ -1,7 +1,7 @@
 {
   "name": "@sidequay/bridge",
-  "version": "0.0.1",
-  "description": "Local bridge that serves ACP coding agents (Claude Code, Antigravity, ...) to a web page over AG-UI",
+  "version": "0.1.0",
+  "description": "Local bridge that shows terminal coding agents (Claude Code, Antigravity, ...) in a web page",
   "type": "module",
   "license": "MIT",
   "private": true,
@@ -20,14 +20,14 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@ag-ui/core": "^1.0.8",
-    "@agentclientprotocol/claude-agent-acp": "^0.119.2",
-    "@agentclientprotocol/sdk": "^2.16.1",
-    "zod": "^4.6.7"
+    "@xterm/addon-serialize": "^0.14.0",
+    "@xterm/headless": "^6.0.0",
+    "node-pty": "^1.1.0",
+    "ws": "^8.23.4"
   },
   "devDependencies": {
-    "@ag-ui/client": "^1.0.8",
     "@types/node": "^22.20.8",
+    "@types/ws": "^8.18.2",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   },
