@@ -2,92 +2,103 @@
 
 English | [繁體中文](README.zh-TW.md)
 
-Put your local coding agents side by side in one web page. The page is static and can be hosted on Cloudflare; the agents run on your own computer, with your own sign-in.
+Your terminal coding agents side by side in one web page, next to the changes they make. The page is static and hosted on Cloudflare; the agents run on your own computer, with your own sign-in.
 
-> **0.0.1, beta.** Interfaces will change. Read [Security](#security) before you use it on files you care about.
+**[Website and demo](https://sidequay.sooneocean.workers.dev)**
 
-| Agent | How it connects | Tested with |
+> **0.1.0, beta.** Interfaces will change. Read [Security](#security) before you use it on files you care about.
+
+| Agent | What runs | Tested with |
 | --- | --- | --- |
-| Claude Code | [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp), driving the `claude` you installed | 2.1.358 |
-| Antigravity CLI | `agy acp` | 1.6.1 |
+| Claude Code | the `claude` you installed, unmodified | 2.1.358 |
+| Antigravity CLI | the `agy` you installed, unmodified | 1.6.1 |
 
-## Try it
+## Use it
 
-You need Node.js 22.19 or later, macOS or Linux, and at least one of the CLIs above, installed and signed in.
+You need macOS or Linux, Chrome, Node.js 22.19 or later, and at least one of the CLIs above, installed and signed in. On Linux, npm also compiles a small module, which needs Python and a C++ compiler.
 
-```sh
-npm install
-npm run dev:web                               # terminal 1: the page
-npm start -- --cwd /absolute/path/to/project  # terminal 2: the bridge
-```
-
-Open the link that the bridge prints. It contains a one-time token, so treat it like a password.
-
-## Host the page on Cloudflare
+In your project folder:
 
 ```sh
-npx wrangler login
-npm run deploy -w @sidequay/web
-npm start -- --cwd /absolute/path/to/project --web https://<your-page>.workers.dev
+npx -y https://github.com/sooneocean/sidequay/releases/download/v0.1.0/sidequay.tgz
 ```
 
-Use Chrome. It asks once whether the site may access apps on this device; allow it. Other browsers are not tested.
+Open the link that it prints. It contains a one-time token, so treat it like a password. Chrome asks once whether the site may access apps on this device; allow it. Other browsers are not tested.
 
 ## How it works
 
 ```
-page (Cloudflare or localhost) ── AG-UI over SSE ──> bridge on 127.0.0.1 ── ACP over stdio ──> agent CLI
+page (Cloudflare) ── WebSocket ──> bridge on 127.0.0.1 ── terminal ──> claude, agy
 ```
 
 - The browser talks to the bridge directly. Cloudflare serves files only and never sees a prompt, a file or the token.
-- An ACP agent waits in the middle of a turn for an approval, while AG-UI ends the run and starts a new one with the answer. The bridge holds the turn open and joins the two, so one turn can span several runs.
-- Closing or reloading the page does not stop an agent. The bridge keeps the events and replays them. Only **Stop** stops it.
-
-### Use the bridge from your own app
-
-Any AG-UI 1.0 client works. Approvals arrive as interrupts and are answered with `resume` and `{ "optionId": "…" }`.
-
-| Endpoint (`Authorization: Bearer <token>`) | |
-| --- | --- |
-| `GET /v1/info` | agents and open conversations |
-| `POST /v1/agents/:agent/runs` | `RunAgentInput` in, AG-UI events out |
-| `GET /v1/threads/:id/events?after=<n>` | replay after event `n`, then follow |
-| `POST /v1/threads/:id/cancel` | stop the current turn |
-| `DELETE /v1/threads/:id` | end the conversation and its process |
-
-To add another ACP agent, add an entry to `packages/bridge/src/agents.ts`.
+- Each agent runs in a real terminal. You sign in, choose models and approve changes in its own screens. There is no Agent SDK and no API in between.
+- Closing or reloading the page does not stop an agent. The bridge keeps its screen and shows it again. **End** stops it, and so does closing the bridge.
+- Claude Code reports whether it is working or waiting through its [hooks](https://code.claude.com/docs/en/hooks), added for that session only. Antigravity has no such report, so it only shows that it is running.
+- **Changes** is what `git diff` finds since the last commit, whoever made the change.
 
 ## Security
 
-The bridge lets a web page run a coding agent on your computer. It:
+The bridge lets a web page type into programs on your computer. It:
 
 - listens on 127.0.0.1 only, and checks a random token, the exact page origin and the host name on every request;
-- starts every session in the agent's "ask first" mode, whatever your own settings say, and refuses agents without one;
-- does not pass on the account details that agents report.
+- starts Claude Code in the mode that asks before changes, whatever your settings say.
 
 What it does **not** do:
 
+- **Protect you from the page itself.** Whoever controls the page in `--web` controls your agents while you are connected, and can run commands through them. If you do not want to trust our page, [host your own](#host-your-own-copy).
 - **Sandbox the agent.** After you allow a command, it runs with your permissions.
-- **Override rules you already have.** Tools allowed in your own Claude Code or Antigravity settings still run without a question. Antigravity also does not ask for edits inside the system temp folder.
-- **Protect you from the page itself.** Whoever controls the page in `--web` controls the agent. Host your own copy.
+- **Override rules you already have.** Tools allowed in your own settings still run without a question, and you can switch modes in the terminal. Antigravity starts in the mode from its own settings, and does not ask for edits inside the system temp folder.
 
 Report problems as described in [SECURITY.md](SECURITY.md).
 
 ## Limits of this version
 
-- Conversations live in the bridge's memory and end with it.
-- Both agents work in the same folder; nothing stops them from editing the same file.
-- Text only: no images, no model picker, no tools or context supplied by the page.
+- Sessions end with the bridge. Use the agent's own `--resume` to continue a conversation.
+- One session per agent, and all agents work in the same folder; nothing stops them from editing the same file.
 - No Windows support.
 
 ## Develop
 
 ```sh
-npm run typecheck && npm test
-npm run build && npm run test:public   # Chrome's permission for local access; needs Chrome
-npm run build && npm run test:real     # the real CLIs; needs Chrome and uses a little of your quota
+npm install
+npm run dev:web                                                              # terminal 1: the page
+npm start -- --cwd /path/to/project --web http://localhost:5173/app/         # terminal 2: the bridge
 ```
+
+```sh
+npm run typecheck && npm test
+npm run build && npm run test:e2e   # the built site in Chrome, with stand-ins for the agents
+```
+
+To add another agent, add an entry to `packages/bridge/src/agents.ts`.
+
+### Release and deployment
+
+GitHub Actions does both when something lands on `main`, after the tests have passed:
+
+1. If the version in `packages/bridge/package.json` is new, it is released on GitHub. Change the version in all three `package.json` files and in `version.ts` together.
+2. The site is deployed to Cloudflare and compared with the build.
+
+Deployment needs, in the repository's settings under **Secrets and variables → Actions**:
+
+| | |
+| --- | --- |
+| Variable `CLOUDFLARE_ACCOUNT_ID` | also switches deployment on |
+| Secret `CLOUDFLARE_API_TOKEN` | a token that may only edit Workers in that account |
+| Variable `SITE_URL` | only for a site at another address |
+
+To go back to the previous version of the site: `npx wrangler rollback` in `apps/web`.
+
+### Host your own copy
+
+```sh
+npx wrangler login
+npm run deploy -w @sidequay/web
+```
+
+Then add `--web https://<your-page>.workers.dev/app/` to the command that starts the bridge.
 
 ## License
 
-[MIT](LICENSE). The Claude adapter installs Anthropic's Claude Agent SDK, which has [its own terms](https://code.claude.com/docs/en/legal-and-compliance). This project is not affiliated with Anthropic, Google or Cloudflare.
+[MIT](LICENSE). Claude Code and Antigravity have their own terms, which apply when you use them here. This project is not affiliated with Anthropic, Google or Cloudflare.

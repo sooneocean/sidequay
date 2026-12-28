@@ -1,6 +1,6 @@
 {
   "name": "sidequay-monorepo",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -17,8 +17,7 @@
     "build": "npm run build --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
-    "test:real": "node e2e/real-agents.mjs",
-    "test:public": "node e2e/public-page.mjs"
+    "test:e2e": "node e2e/site.mjs"
   },
   "devDependencies": {
     "playwright-core": "^1.66.1"

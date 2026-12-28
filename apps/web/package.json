@@ -1,6 +1,6 @@
 {
   "name": "@sidequay/web",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "type": "module",
   "license": "MIT",
   "private": true,
@@ -13,9 +13,10 @@
     "deploy": "npm run build && wrangler deploy"
   },
   "dependencies": {
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1",
-    "react-markdown": "^10.1.0"
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@types/react": "^19.3.4",
@@ -24,8 +25,6 @@
     "typescript": "^7.1.2",
     "vite": "^8.4.6",
     "vitest": "^5.1.2",
-    "wrangler": "^4.177.0",
-    "@ag-ui/core": "^1.0.8",
-    "zod": "^4.6.7"
+    "wrangler": "^4.177.0"
   }
 }

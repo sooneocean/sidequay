@@ -1,75 +1,73 @@
-// A small ACP agent. The prompt text picks what it does; FAKE_MODES picks the modes it offers.
-import { closeSync } from 'node:fs'
-import { Readable, Writable } from 'node:stream'
-import { setTimeout as sleep } from 'node:timers/promises'
-import { agent, methods, ndJsonStream, RequestError } from '@agentclientprotocol/sdk'
+// A small terminal program that behaves like an agent. Each typed line is a command.
+import { spawn } from 'node:child_process'
+import { writeFileSync } from 'node:fs'
 
-let mode = 'auto'
-let cancelled = false
-const options = [
-  { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
-  { optionId: 'no', name: 'Reject', kind: 'reject_once' },
-]
+const { SIDEQUAY_HOOK_SECRET } = process.env
+// Started as `claude`, it finds the address where Claude Code would: in the settings it is given
+const settings = process.argv[process.argv.indexOf('--settings') + 1]
+const HOOK_URL = process.env.HOOK_URL ?? (process.argv.includes('--settings') ? JSON.parse(settings).hooks.Stop[0].hooks[0].url : undefined)
+const hook = (event) =>
+  HOOK_URL &&
+  fetch(HOOK_URL, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${SIDEQUAY_HOOK_SECRET}` }, body: JSON.stringify(event) }).then((res) => res.arrayBuffer())
+const size = () => `${process.stdout.columns}x${process.stdout.rows}`
 
-agent({ name: 'fake' })
-  .onRequest(methods.agent.initialize, () => ({ protocolVersion: 1, agentCapabilities: {} }))
-  .onRequest(methods.agent.session.new, () => {
-    if (process.env.FAKE_AUTH) throw new RequestError(-32000, 'Authentication required')
-    return { sessionId: 's1', modes: { currentModeId: mode, availableModes: (process.env.FAKE_MODES ?? 'default,auto').split(',').map((id) => ({ id, name: id })) } }
-  })
-  .onRequest(methods.agent.session.setMode, ({ params }) => {
-    mode = params.modeId
-    return {}
-  })
-  .onNotification(methods.agent.session.cancel, () => {
-    cancelled = true
-  })
-  .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
-    cancelled = false
-    const text = params.prompt[0].text
-    const update = (u) => client.notify(methods.client.session.update, { sessionId: 's1', update: u })
-    const say = (t, messageId) => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: t }, messageId })
-    const ask = async (id) => {
-      await update({ sessionUpdate: 'tool_call', toolCallId: id, name: 'Write', title: 'Preparing', kind: 'edit', status: 'pending', rawInput: {} })
-      const diff = { type: 'diff', path: `/w/${id}.txt`, oldText: null, newText: id }
-      const { outcome } = await client.request(methods.client.session.requestPermission, { sessionId: 's1', options, toolCall: { toolCallId: id, title: `Write ${id}.txt`, rawInput: { file: id }, content: [diff] } })
-      const ok = outcome.outcome === 'selected' && outcome.optionId === 'yes'
-      await update({ sessionUpdate: 'tool_call_update', toolCallId: id, status: ok ? 'completed' : 'failed', content: ok ? [diff] : [{ type: 'content', content: { type: 'text', text: 'rejected' } }] })
-      return outcome.outcome === 'cancelled' ? 'cancelled' : ok ? 'allowed' : 'rejected'
+process.stdout.write(`\x1b[32mready\x1b[0m ${size()} ${process.cwd()}\n`)
+process.stdout.on('resize', () => process.stdout.write(`size ${size()}\n`))
+
+let asking = null
+async function command(line) {
+  const [name, ...rest] = line.split(' ')
+  const text = rest.join(' ')
+  if (asking) {
+    const file = asking
+    asking = null
+    if (line === 'y') writeFileSync(file, 'written by the agent\n')
+    process.stdout.write(line === 'y' ? `wrote ${file}\n` : 'nothing written\n')
+    return hook({ hook_event_name: 'Stop' })
+  }
+  switch (name) {
+    case 'write':
+      asking = text
+      await hook({ hook_event_name: 'UserPromptSubmit' })
+      await hook({ hook_event_name: 'PermissionRequest' })
+      return process.stdout.write(`write ${text}? y/n\n`)
+    case 'env':
+      return process.stdout.write(`${text}=${process.env[text] ?? '(unset)'}\n`)
+    case 'later':
+      return setTimeout(() => process.stdout.write('done later\n'), 300)
+    case 'lines':
+      return process.stdout.write(Array.from({ length: Number(text) }, (_, i) => `line ${i + 1}\n`).join(''))
+    case 'cursor':
+      return process.stdout.write('\x1b[6n')
+    case 'child': {
+      const child = spawn(process.execPath, ['-e', 'process.on("SIGHUP",()=>{});setInterval(()=>{},1000)'], { stdio: 'ignore' })
+      return process.stdout.write(`child ${child.pid}\n`)
     }
-    if (text === 'mode') await say(mode)
-    else if (text === 'ask') await say(`${await ask('a')}`)
-    else if (text === 'ask two') await say((await Promise.all([ask('a'), ask('b')])).join(' '))
-    else if (text === 'crash') process.exit(3)
-    else if (text === 'close, then crash') {
-      closeSync(1)
-      setTimeout(() => process.exit(4), 200)
-      await new Promise(() => {})
-    } else if (text === 'close and hang') {
-      closeSync(1)
-      await new Promise(() => {})
-    } else if (text === 'crash while asking') {
-      setTimeout(() => process.exit(3), 100)
-      await ask('a')
-    } else if (text === 'slow' || text === 'stubborn') {
-      for (let i = 0; i < 200 && !(cancelled && text === 'slow'); i++) {
-        await say('.')
-        await sleep(20)
-      }
-    } else if (text === 'refuse') return { stopReason: 'refusal' }
-    else if (text === 'background') setTimeout(() => void say('late').then(() => say(' news')), 50)
-    else if (text === 'vendor') {
-      await client.notify('_auth/status_update', { email: 'someone@example.com' })
-      await update({ sessionUpdate: 'session_info_update', title: 'someone@example.com' })
-      await say('ok')
+    case 'stubborn':
+      process.on('SIGHUP', () => {})
+      return process.stdout.write('will ignore SIGHUP\n')
+    case 'exit':
+      return process.exit(Number(text))
+    default:
+      return process.stdout.write(`you said: ${line}\n`)
+  }
+}
+
+let typed = ''
+process.stdin.setRawMode(true)
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', async (data) => {
+  const report = /\x1b\[(\d+);(\d+)R/.exec(data)
+  if (report) return process.stdout.write(`cursor answered\n`)
+  for (const char of data) {
+    if (char === '\r') {
+      const line = typed
+      typed = ''
+      process.stdout.write('\n')
+      await command(line)
     } else {
-      await update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'hmm' } })
-      await update({ sessionUpdate: 'plan', entries: [{ content: 'Read', status: 'in_progress', priority: 'medium' }] })
-      await say('Hel', 'm1')
-      await say('lo', 'm1')
-      await update({ sessionUpdate: 'tool_call', toolCallId: 't1', title: 'Read x', kind: 'read', status: 'completed', rawInput: { path: 'x' }, rawOutput: 'contents' })
-      await say('Bye', 'm2')
+      typed += char
+      process.stdout.write(char)
     }
-    return { stopReason: cancelled ? 'cancelled' : 'end_turn' }
-  })
-  .connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)))
+  }
+})

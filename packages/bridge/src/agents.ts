@@ -1,16 +1,17 @@
-import { accessSync, constants, readFileSync, statSync } from 'node:fs'
-import { createRequire } from 'node:module'
-import { delimiter, dirname, join } from 'node:path'
+import { accessSync, constants, statSync } from 'node:fs'
+import { delimiter, join } from 'node:path'
+
+export interface HookTarget {
+  url: string
+  /** Name of the environment variable that holds the session's hook secret. */
+  secretEnv: string
+}
 
 export interface AgentSpec {
   id: string
   name: string
-  /** ACP session mode in which the agent asks before every change. Sessions are forced into it. */
-  askMode: string
-  /** Shown when the agent rejects a session because nobody is signed in. */
-  loginHint: string
   /** Throws a user-facing message when the agent cannot run on this machine. */
-  launch(): { command: string; args: string[]; env?: Record<string, string> }
+  launch(hooks: HookTarget): { command: string; args: string[] }
 }
 
 export class AgentUnavailableError extends Error {}
@@ -35,30 +36,24 @@ function installed(name: string, install: string): string {
   return file
 }
 
-function claudeAdapter(): string {
-  const manifest = createRequire(import.meta.url).resolve('@agentclientprotocol/claude-agent-acp/package.json')
-  const { bin } = JSON.parse(readFileSync(manifest, 'utf8')) as { bin: Record<string, string> }
-  return join(dirname(manifest), bin['claude-agent-acp']!)
+const CLAUDE_EVENTS = ['UserPromptSubmit', 'PermissionRequest', 'Notification', 'PostToolUse', 'PostToolUseFailure', 'Stop', 'StopFailure', 'Interrupt']
+
+/** Claude Code tells what it is doing through its own hooks. They only observe: the bridge never answers with a decision. */
+export function claudeSettings({ url, secretEnv }: HookTarget): string {
+  const hook = { type: 'http', url, timeout: 2, headers: { Authorization: `Bearer $${secretEnv}` }, allowedEnvVars: [secretEnv] }
+  return JSON.stringify({ hooks: Object.fromEntries(CLAUDE_EVENTS.map((event) => [event, [{ hooks: [hook] }]])) })
 }
 
+/** The user's own, unmodified programs. Sign-in and approvals happen in their own screens. */
 export const builtinAgents: AgentSpec[] = [
   {
     id: 'claude',
     name: 'Claude Code',
-    askMode: 'default',
-    loginHint: 'Run `claude` in a terminal and sign in, then try again.',
-    // The adapter drives the Claude Code that is already installed and signed in; it never sees a login of ours.
-    launch: () => ({
-      command: process.execPath,
-      args: [claudeAdapter()],
-      env: { CLAUDE_CODE_EXECUTABLE: process.env.CLAUDE_CODE_EXECUTABLE ?? installed('claude', 'Install Claude Code first.') },
-    }),
+    launch: (hooks) => ({ command: installed('claude', 'Install Claude Code first.'), args: ['--permission-mode', 'default', '--settings', claudeSettings(hooks)] }),
   },
   {
     id: 'agy',
     name: 'Antigravity',
-    askMode: 'default',
-    loginHint: 'Run `agy login` in a terminal, then try again.',
-    launch: () => ({ command: installed('agy', 'Install the Antigravity CLI first.'), args: ['acp', '--process-per-session'] }),
+    launch: () => ({ command: installed('agy', 'Install the Antigravity CLI first.'), args: [] }),
   },
 ]

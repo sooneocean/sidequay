@@ -4,11 +4,11 @@ import { realpathSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { sep } from 'node:path'
 import { parseArgs } from 'node:util'
-import { Bridge, listen } from './server.ts'
+import { Bridge } from './server.ts'
 import { VERSION } from './version.ts'
 
-/** Where `npm run dev` serves the page. Pass --web to use a deployed copy. */
-const DEFAULT_WEB = 'http://localhost:5173'
+/** The official page. Pass --web to use your own copy. */
+const DEFAULT_WEB = 'https://sidequay.sooneocean.workers.dev/app/'
 const HELP = `Sidequay bridge ${VERSION}
 
 Usage: sidequay [options]
@@ -57,7 +57,7 @@ try {
 
 const token = randomBytes(32).toString('base64url')
 const bridge = new Bridge({ token, cwd, origins: [web.origin] })
-const server = await listen(bridge, port).catch((err: NodeJS.ErrnoException) => fail(err.code === 'EADDRINUSE' ? `Port ${port} is in use. Pass --port with another number.` : err.message))
+const server = await bridge.listen(port).catch((err: NodeJS.ErrnoException) => fail(err.code === 'EADDRINUSE' ? `Port ${port} is in use. Pass --port with another number.` : err.message))
 
 // The fragment never leaves the browser, so the page's host does not see the token
 web.hash = new URLSearchParams({ port: String(port), token }).toString()
